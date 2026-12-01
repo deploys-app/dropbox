@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"os"
 	"time"
@@ -35,6 +36,12 @@ func main() {
 		Level: &logLevel,
 	})))
 
+	signKey, err := loadSignKey(config.MustString("sign_key"))
+	if err != nil {
+		slog.Error("refusing to start", "error", err)
+		os.Exit(1)
+	}
+
 	go cachestore.RunGCInterval(ctx, time.Hour)
 
 	db, err := sql.Open("postgres", config.MustString("db_url"))
@@ -61,10 +68,8 @@ func main() {
 		BaseURL:        config.StringDefault("base_url", "https://dropbox.deploys.app/files/"),
 		CDNBaseURL:     config.String("cdn_base_url"),
 		InternalSecret: config.String("internal_secret"),
-		// sign_key is the HMAC key used to sign download tokens.
-		// Required — rotating it invalidates all outstanding URLs (which
-		// is the right behavior if a key ever leaks).
-		SignKey: []byte(config.MustString("sign_key")),
+		// Rotating sign_key invalidates outstanding URLs.
+		SignKey: signKey,
 		// max_upload_size caps the maxSize a signed-upload URL will accept
 		// (bytes). Unset/<=0 falls back to defaultMaxUploadSize.
 		MaxUploadSize: config.Int64Default("max_upload_size", 0),
@@ -92,4 +97,15 @@ func main() {
 		slog.Error("listen and serve", "error", err)
 		os.Exit(1)
 	}
+}
+
+// errEmptySignKey rejects an empty HMAC key. HMAC-SHA256("") is public,
+// so anyone could mint download and upload tokens.
+var errEmptySignKey = errors.New("sign_key is empty")
+
+func loadSignKey(key string) ([]byte, error) {
+	if key == "" {
+		return nil, errEmptySignKey
+	}
+	return []byte(key), nil
 }
