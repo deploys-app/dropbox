@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -572,7 +573,9 @@ func TestFileHandler_CDNInternalClientStreams(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
 	r.SetPathValue("token", signedToken(fn))
-	r.Header.Set("X-Real-Ip", "10.0.0.5") // private IP -> internal
+	// The TCP peer is in-cluster. A public X-Real-Ip must not force the CDN.
+	r.RemoteAddr = "10.0.0.5:1234"
+	r.Header.Set("X-Real-Ip", "203.0.113.5")
 	w := httptest.NewRecorder()
 	app.fileHandler(w, r)
 
@@ -584,19 +587,19 @@ func TestFileHandler_CDNInternalClientStreams(t *testing.T) {
 	}
 }
 
-func TestFileHandler_CDNRedirectPublicXRealIP(t *testing.T) {
+func TestFileHandler_CDNIgnoresSpoofedXRealIP(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
 	app := newTestApp(bkt, authorized)
 	app.CDNBaseURL = "https://cdn.example.com/"
 
-	fn := validTestFn("publicfile")
+	fn := validTestFn("spooffile")
 	bw, err := bkt.NewWriter(t.Context(), fn, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bw.Write([]byte("public"))
+	bw.Write([]byte("secret-origin"))
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -604,12 +607,62 @@ func TestFileHandler_CDNRedirectPublicXRealIP(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
 	r.SetPathValue("token", signedToken(fn))
-	r.Header.Set("X-Real-Ip", "203.0.113.5") // public IP -> CDN path
+	// Public peer spoofing a private X-Real-Ip must still redirect.
+	r.RemoteAddr = "203.0.113.5:443"
+	r.Header.Set("X-Real-Ip", "10.0.0.5")
 	w := httptest.NewRecorder()
 	app.fileHandler(w, r)
 
 	if w.Code != http.StatusTemporaryRedirect {
-		t.Fatalf("status = %d, want 307 (public callers redirect)", w.Code)
+		t.Fatalf("status = %d, want 307 (spoofed X-Real-Ip must not stream)", w.Code)
+	}
+	if got := w.Body.String(); strings.Contains(got, "secret-origin") {
+		t.Errorf("body streamed the object: %q", got)
+	}
+}
+
+func TestFileHandler_CDNTrustedProxyUsesXRealIP(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+	app.CDNBaseURL = "https://cdn.example.com/"
+	app.trustedProxies = mustTrustedProxies(t, "192.0.2.10")
+
+	fn := validTestFn("proxiedfile")
+	bw, err := bkt.NewWriter(t.Context(), fn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bw.Write([]byte("proxied bytes"))
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	token := signedToken(fn)
+	public := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
+	public = public.WithContext(db.Ctx())
+	public.SetPathValue("token", token)
+	public.RemoteAddr = "192.0.2.10:443"
+	public.Header.Set("X-Real-Ip", "203.0.113.9")
+	w := httptest.NewRecorder()
+	app.fileHandler(w, public)
+	if w.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("public client via proxy: status = %d, want 307", w.Code)
+	}
+
+	internal := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
+	internal = internal.WithContext(db.Ctx())
+	internal.SetPathValue("token", token)
+	internal.RemoteAddr = "192.0.2.10:443"
+	internal.Header.Set("X-Real-Ip", "10.1.2.3")
+	w = httptest.NewRecorder()
+	app.fileHandler(w, internal)
+	if w.Code != http.StatusOK {
+		t.Fatalf("private client via proxy: status = %d, want 200", w.Code)
+	}
+	if got := w.Body.String(); got != "proxied bytes" {
+		t.Errorf("body = %q, want %q", got, "proxied bytes")
 	}
 }
 
@@ -916,27 +969,96 @@ func TestCDNFileHandler_BucketMissNegativeCached(t *testing.T) {
 
 func TestIsInternalClient(t *testing.T) {
 	t.Parallel()
+	proxies := mustTrustedProxies(t, "10.8.0.0/16, 192.0.2.10, ::ffff:192.0.2.11")
+	app := &App{}
+	trusted := &App{trustedProxies: proxies}
 	cases := []struct {
-		ip   string
-		want bool
+		name   string
+		app    *App
+		remote string
+		header string
+		want   bool
 	}{
-		{"", false},
-		{"not-an-ip", false},
-		{"10.0.0.1", true},
-		{"172.16.5.5", true},
-		{"192.168.1.1", true},
-		{"127.0.0.1", true},
-		{"169.254.1.1", true},
-		{"203.0.113.5", false},
-		{"8.8.8.8", false},
+		{name: "peer private ignores public header", app: app, remote: "10.0.0.5:4000", header: "8.8.8.8", want: true},
+		{name: "peer rfc1918 172", app: app, remote: "172.16.5.5:1", want: true},
+		{name: "peer rfc1918 192.168", app: app, remote: "192.168.1.1:1", want: true},
+		{name: "peer loopback", app: app, remote: "127.0.0.1:1", want: true},
+		{name: "peer link local", app: app, remote: "169.254.1.1:1", want: true},
+		{name: "peer v6 ula", app: app, remote: "[fd00::1]:1", want: true},
+		{name: "peer v6 loopback", app: app, remote: "[::1]:1", want: true},
+		{name: "peer v6 link local", app: app, remote: "[fe80::1]:1", want: true},
+		{name: "peer public spoofed private header", app: app, remote: "203.0.113.5:443", header: "10.0.0.1", want: false},
+		{name: "peer public", app: app, remote: "8.8.8.8:1", header: "127.0.0.1", want: false},
+		{name: "missing remote", app: app, remote: "", header: "10.0.0.1", want: false},
+		{name: "garbage remote", app: app, remote: "not-an-ip", header: "10.0.0.1", want: false},
+		{name: "header only", app: app, remote: "203.0.113.5:1", header: "not-an-ip", want: false},
+		{name: "ipv4-mapped peer is private", app: app, remote: "[::ffff:10.0.0.5]:1", header: "8.8.8.8", want: true},
+		{name: "trusted proxy public client", app: trusted, remote: "10.8.1.1:80", header: "203.0.113.9", want: false},
+		{name: "trusted proxy private client", app: trusted, remote: "10.8.1.1:80", header: "10.1.2.3", want: true},
+		{name: "trusted proxy trimmed header", app: trusted, remote: "192.0.2.10:9", header: "  192.168.1.9  ", want: true},
+		{name: "trusted proxy mapped config ip", app: trusted, remote: "192.0.2.11:9", header: "10.0.0.8", want: true},
+		{name: "trusted proxy bad header uses peer", app: trusted, remote: "10.8.1.1:80", header: "not-an-ip", want: true},
+		{name: "trusted proxy empty header uses peer", app: trusted, remote: "10.8.1.1:80", want: true},
+		{name: "outside allowlist ignores header", app: trusted, remote: "10.9.1.1:80", header: "8.8.8.8", want: true},
+		{name: "public peer outside allowlist", app: trusted, remote: "203.0.113.8:1", header: "10.0.0.1", want: false},
+		{name: "mapped peer matches v4 prefix", app: trusted, remote: "[::ffff:10.8.0.2]:80", header: "8.8.8.8", want: false},
 	}
 	for _, tc := range cases {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
-		if tc.ip != "" {
-			r.Header.Set("X-Real-Ip", tc.ip)
-		}
-		if got := isInternalClient(r); got != tc.want {
-			t.Errorf("isInternalClient(%q) = %v, want %v", tc.ip, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.RemoteAddr = tc.remote
+			if tc.header != "" {
+				r.Header.Set("X-Real-Ip", tc.header)
+			}
+			if got := tc.app.isInternalClient(r); got != tc.want {
+				t.Errorf("isInternalClient() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	t.Parallel()
+	list, err := parseTrustedProxies(" 10.1.2.3/8 , 192.0.2.10 ,, fd00::/8 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !list.contains(netip.MustParseAddr("10.9.9.9")) {
+		t.Error("10.9.9.9 not in 10.1.2.3/8")
+	}
+	if list.contains(netip.MustParseAddr("11.0.0.1")) {
+		t.Error("11.0.0.1 matched 10/8")
+	}
+	if !list.contains(netip.MustParseAddr("192.0.2.10")) {
+		t.Error("bare IP not trusted")
+	}
+	if !list.contains(netip.MustParseAddr("fd00::abcd")) {
+		t.Error("fd00::abcd not in fd00::/8")
+	}
+
+	empty, err := parseTrustedProxies(" , ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.contains(netip.MustParseAddr("127.0.0.1")) {
+		t.Error("empty list trusted a peer")
+	}
+	if (*trustedProxyList)(nil).contains(netip.MustParseAddr("10.0.0.1")) {
+		t.Error("nil list trusted a peer")
+	}
+
+	for _, bad := range []string{"nope", "10.0.0.1/99", "10.0.0.0/8, bogus", "::ffff:10.0.0.0/104", "0.0.0.0/0", "::/0"} {
+		if _, err := parseTrustedProxies(bad); err == nil {
+			t.Errorf("parseTrustedProxies(%q) succeeded", bad)
 		}
 	}
+}
+
+func mustTrustedProxies(t *testing.T, s string) *trustedProxyList {
+	t.Helper()
+	list, err := parseTrustedProxies(s)
+	if err != nil {
+		t.Fatalf("parseTrustedProxies(%q): %v", s, err)
+	}
+	return list
 }

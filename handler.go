@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +31,10 @@ type App struct {
 	// MaxUploadSize caps the maxSize a signed-upload URL will accept (bytes).
 	// Zero falls back to defaultMaxUploadSize.
 	MaxUploadSize int64
-	checkAuth     func(ctx context.Context, auth, project, projectID string) AuthResult
+	// trustedProxies are immediate peers allowed to set X-Real-Ip.
+	// Nil or empty ignores the header. See isInternalClient.
+	trustedProxies *trustedProxyList
+	checkAuth      func(ctx context.Context, auth, project, projectID string) AuthResult
 }
 
 func (a *App) routes() http.Handler {
@@ -281,15 +285,110 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-// isInternalClient returns true when the request originates from a
-// private/loopback/link-local IP per the X-Real-Ip header. Internal callers
-// (in-cluster fetches) bypass the CDN redirect and read files directly.
-func isInternalClient(r *http.Request) bool {
-	ip := net.ParseIP(r.Header.Get("X-Real-Ip"))
-	if ip == nil {
+// trustedProxyList is the set of immediate peers allowed to supply X-Real-Ip.
+// The proxy must overwrite that header with the client it observed; this
+// process cannot tell a forwarded client value from one the proxy set.
+type trustedProxyList struct {
+	prefixes []netip.Prefix
+}
+
+// parseTrustedProxies parses a comma-separated list of IPs and CIDRs.
+// An empty string trusts nobody. A /0 prefix is rejected: it would trust
+// X-Real-Ip from every peer and restore the header bypass.
+func parseTrustedProxies(s string) (*trustedProxyList, error) {
+	var prefixes []netip.Prefix
+	for part := range strings.SplitSeq(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		pfx, err := parseTrustedProxy(part)
+		if err != nil {
+			return nil, err
+		}
+		if pfx.Bits() == 0 {
+			return nil, fmt.Errorf("trusted_proxies: %q trusts every address", part)
+		}
+		prefixes = append(prefixes, pfx)
+	}
+	return &trustedProxyList{prefixes: prefixes}, nil
+}
+
+func parseTrustedProxy(part string) (netip.Prefix, error) {
+	if addr, err := netip.ParseAddr(part); err == nil {
+		addr = addr.Unmap()
+		pfx, err := addr.Prefix(addr.BitLen())
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("trusted_proxies: %q: %w", part, err)
+		}
+		return pfx, nil
+	}
+	host, bitsStr, ok := strings.Cut(part, "/")
+	if !ok {
+		return netip.Prefix{}, fmt.Errorf("trusted_proxies: invalid entry %q", part)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("trusted_proxies: %q: %w", part, err)
+	}
+	// Keep the configured family. An IPv4-mapped CIDR would not match the
+	// unmapped peer address, so reject it instead of trusting nothing quietly.
+	if addr.Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("trusted_proxies: %q: use an IPv4 CIDR", part)
+	}
+	bits, err := strconv.Atoi(bitsStr)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("trusted_proxies: %q: %w", part, err)
+	}
+	pfx, err := addr.Prefix(bits)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("trusted_proxies: %q: %w", part, err)
+	}
+	return pfx, nil
+}
+
+func (p *trustedProxyList) contains(ip netip.Addr) bool {
+	if p == nil || !ip.IsValid() {
 		return false
 	}
+	ip = ip.Unmap()
+	for _, pfx := range p.prefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInternalClient reports whether the request should skip the CDN redirect
+// and stream from this process. The immediate peer (r.RemoteAddr) decides.
+// X-Real-Ip is consulted only when that peer is in trustedProxies; any other
+// caller can set the header, so it is ignored. A private, loopback, or
+// link-local address is in-cluster.
+func (a *App) isInternalClient(r *http.Request) bool {
+	peer, ok := peerAddr(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	ip := peer
+	if a != nil && a.trustedProxies.contains(peer) {
+		if hdr, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-Ip"))); err == nil {
+			ip = hdr.Unmap()
+		}
+	}
 	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()
+}
+
+func peerAddr(remoteAddr string) (netip.Addr, bool) {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
 }
 
 func jsonFail(w http.ResponseWriter, msg string, status int) {
