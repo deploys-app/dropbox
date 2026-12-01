@@ -27,7 +27,7 @@ Docker image is built and pushed automatically on push to `main`. See `.github/w
 | `bucket_name` | GCS bucket name                                          |
 | `sign_key`    | HMAC key for signing download tokens. Rotating invalidates every outstanding URL. |
 | `base_url`    | Download URL prefix (default: `https://dropbox.deploys.app/files/`) |
-| `internal_secret` | Bearer token guarding `POST /internal/gc`. When unset, the endpoint is unauthenticated. |
+| `internal_secret` | Bearer token required by `POST /internal/gc`. When unset, the endpoint rejects every request. |
 | `max_upload_size` | Cap (bytes) on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
 | `PORT`        | Listen port (default: `8080`)                            |
 
@@ -225,7 +225,7 @@ still `404` the file until its per-process cache expires.
 
 Deletes every file whose `expires_at` is in the past from both GCS and PostgreSQL, then returns `204 No Content`. Storage objects that are already gone are ignored, so re-running is safe. This is the only mechanism that reclaims expired files — nothing runs it on a timer inside the service, so schedule an external caller.
 
-When `internal_secret` is set, the request must carry `Authorization: Bearer <internal_secret>`; otherwise it returns `401`. Leave `internal_secret` unset only if the route is unreachable from outside the cluster.
+The request must carry `Authorization: Bearer <internal_secret>`. A missing or wrong token returns `401 Unauthorized`. When `internal_secret` is unset, every request returns `403 Forbidden` and nothing is deleted. The process still starts without the variable; set it before scheduling GC. A garbage-collection failure returns `500` with a generic body. The error detail is written to the log.
 
 ### Schedule with Cloud Scheduler
 
