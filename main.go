@@ -56,11 +56,18 @@ func main() {
 
 	apiEndpoint = config.StringDefault("api_endpoint", apiEndpoint)
 
+	proxies, err := parseTrustedProxies(config.String("trusted_proxies"))
+	if err != nil {
+		slog.Error("trusted_proxies", "error", err)
+		os.Exit(1)
+	}
+
 	app := &App{
 		Bucket:         bkt,
 		BaseURL:        config.StringDefault("base_url", "https://dropbox.deploys.app/files/"),
 		CDNBaseURL:     config.String("cdn_base_url"),
 		InternalSecret: config.String("internal_secret"),
+		trustedProxies: proxies,
 		// sign_key is the HMAC key used to sign download tokens.
 		// Required — rotating it invalidates all outstanding URLs (which
 		// is the right behavior if a key ever leaks).

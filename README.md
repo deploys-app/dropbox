@@ -29,6 +29,7 @@ Docker image is built and pushed automatically on push to `main`. See `.github/w
 | `base_url`    | Download URL prefix (default: `https://dropbox.deploys.app/files/`) |
 | `internal_secret` | Bearer token guarding `POST /internal/gc`. When unset, the endpoint is unauthenticated. |
 | `max_upload_size` | Cap (bytes) on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
+| `trusted_proxies` | Comma-separated IPs or CIDRs allowed to set `X-Real-Ip` for the in-cluster CDN bypass. The proxy must overwrite the header. Unset ignores it and uses the TCP peer. |
 | `PORT`        | Listen port (default: `8080`)                            |
 
 ---

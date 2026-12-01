@@ -102,7 +102,7 @@ func (a *App) fileHandler(w http.ResponseWriter, r *http.Request) {
 	// URL we can re-verify. Cache hits never come back to this origin, so
 	// the bill is an over-approximation; that matches the registry pattern
 	// and is what /_internal/calculate-dropbox-usages assumes.
-	if a.CDNBaseURL != "" && !isInternalClient(r) {
+	if a.CDNBaseURL != "" && !a.isInternalClient(r) {
 		downloadCount.WithLabelValues(meta.ProjectID).Inc()
 		egressBytes.WithLabelValues(meta.ProjectID).Add(float64(attrs.Size))
 		http.Redirect(w, r, a.CDNBaseURL+token, http.StatusTemporaryRedirect)
