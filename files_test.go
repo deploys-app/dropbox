@@ -48,8 +48,11 @@ func TestFileHandler_Success(t *testing.T) {
 	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
 		t.Errorf("Cache-Control = %q", cc)
 	}
-	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "hello.txt") {
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="hello.txt"` {
 		t.Errorf("Content-Disposition = %q", cd)
+	}
+	if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
 	}
 	if cl := w.Header().Get("Content-Length"); cl != "11" {
 		t.Errorf("Content-Length = %q, want 11", cl)
@@ -99,36 +102,105 @@ func TestFileHandler_RouteIntegration(t *testing.T) {
 	}
 }
 
-func TestFileHandler_NoHeadersWhenAttrsEmpty(t *testing.T) {
+func TestFileHandler_DefaultDownloadHeaders(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
 	app := newTestApp(bkt, authorized)
 
-	fn := validTestFn("plain")
-	bw, err := bkt.NewWriter(t.Context(), fn, nil)
+	// HTML with detection disabled leaves Content-Type empty. ServeContent
+	// would sniff that as text/html; the response must not.
+	body := []byte("<!DOCTYPE html><html><body><script>alert(1)</script></body></html>")
+	fn := validTestFn("nosniff")
+	bw, err := bkt.NewWriter(t.Context(), fn, &blob.WriterOptions{DisableContentTypeDetection: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bw.Write([]byte("plain"))
+	if _, err := bw.Write(body); err != nil {
+		t.Fatal(err)
+	}
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	handlers := []struct {
+		name string
+		h    func(http.ResponseWriter, *http.Request)
+		path string
+	}{
+		{"file", app.fileHandler, "/files/"},
+		{"cdn", app.cdnFileHandler, "/_cdn/"},
+	}
+	for _, tc := range handlers {
+		t.Run(tc.name, func(t *testing.T) {
+			token := signedToken(fn)
+			r := httptest.NewRequest(http.MethodGet, tc.path+token, nil)
+			r = r.WithContext(db.Ctx())
+			r.SetPathValue("token", token)
+			w := httptest.NewRecorder()
+			tc.h(w, r)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if w.Body.String() != string(body) {
+				t.Errorf("body = %q", w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); ct != defaultContentType {
+				t.Errorf("Content-Type = %q, want %s", ct, defaultContentType)
+			}
+			if cd := w.Header().Get("Content-Disposition"); cd != "attachment" {
+				t.Errorf("Content-Disposition = %q, want attachment", cd)
+			}
+			if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
+			}
+			if cc := w.Header().Get("Cache-Control"); cc != "" {
+				t.Errorf("Cache-Control = %q, want empty when none set", cc)
+			}
+		})
+	}
+}
+
+func TestFileHandler_InlineDispositionForcedToAttachment(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("inline")
+	bw, err := bkt.NewWriter(t.Context(), fn, &blob.WriterOptions{
+		ContentType:        "text/html",
+		ContentDisposition: `inline; filename="page.html"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bw.Write([]byte("<html>hi</html>")); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	token := signedToken(fn)
+	r := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
 	r = r.WithContext(db.Ctx())
-	r.SetPathValue("token", signedToken(fn))
+	r.SetPathValue("token", token)
 	w := httptest.NewRecorder()
 	app.fileHandler(w, r)
 
-	if cd := w.Header().Get("Content-Disposition"); cd != "" {
-		t.Errorf("Content-Disposition = %q, want empty when none set", cd)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
 	}
-	if cc := w.Header().Get("Cache-Control"); cc != "" {
-		t.Errorf("Cache-Control = %q, want empty when none set", cc)
+	if ct := w.Header().Get("Content-Type"); ct != "text/html" {
+		t.Errorf("Content-Type = %q, want stored text/html", ct)
 	}
-	if cl := w.Header().Get("Content-Length"); cl != "5" {
-		t.Errorf("Content-Length = %q, want 5", cl)
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="page.html"` {
+		t.Errorf("Content-Disposition = %q", cd)
+	}
+	if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
 	}
 }
 
