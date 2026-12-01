@@ -28,7 +28,7 @@ Docker image is built and pushed automatically on push to `main`. See `.github/w
 | `sign_key`    | HMAC key for signing download tokens. Rotating invalidates every outstanding URL. |
 | `base_url`    | Download URL prefix (default: `https://dropbox.deploys.app/files/`) |
 | `internal_secret` | Bearer token required by `POST /internal/gc`. When unset, the endpoint rejects every request. |
-| `max_upload_size` | Cap (bytes) on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
+| `max_upload_size` | Cap (bytes) on a `POST /` body and on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
 | `PORT`        | Listen port (default: `8080`)                            |
 
 ---
@@ -69,7 +69,10 @@ Endpoint: https://dropbox.deploys.app/
 
 File data binary. The body must be non-empty — an upload that carries zero
 bytes (including a chunked / unknown-length request that turns out to be empty)
-is rejected with `body empty` and stores nothing.
+is rejected with `body empty` and stores nothing. A body larger than
+`max_upload_size` (default 5 GiB) is rejected with HTTP 413 and `file too large`,
+whether `Content-Length` declares the size or the body is chunked. Nothing is
+stored.
 
 #### Responses
 
@@ -94,6 +97,19 @@ is rejected with `body empty` and stores nothing.
 	"ok": false,
 	"error": {
 		"message": "api: unauthorized"
+	}
+}
+```
+
+##### Payload Too Large
+
+HTTP 413. The body exceeds `max_upload_size` (default 5 GiB). No object is stored.
+
+```json
+{
+	"ok": false,
+	"error": {
+		"message": "file too large"
 	}
 }
 ```

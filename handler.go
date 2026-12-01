@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,7 +19,6 @@ import (
 
 	"github.com/acoshift/pgsql/pgctx"
 	"gocloud.dev/blob"
-	"gocloud.dev/gcerrors"
 )
 
 type App struct {
@@ -27,8 +27,8 @@ type App struct {
 	CDNBaseURL     string
 	InternalSecret string
 	SignKey        []byte
-	// MaxUploadSize caps the maxSize a signed-upload URL will accept (bytes).
-	// Zero falls back to defaultMaxUploadSize.
+	// MaxUploadSize caps a direct POST / body and the maxSize a signed-upload
+	// URL will accept (bytes). Zero falls back to defaultMaxUploadSize.
 	MaxUploadSize int64
 	checkAuth     func(ctx context.Context, auth, project, projectID string) AuthResult
 }
@@ -87,6 +87,15 @@ func (a *App) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Same cap as a signed-upload grant (max_upload_size, else 5 GiB). A known
+	// Content-Length over the cap is rejected before any bucket write. Chunked
+	// requests report ContentLength == -1 and fall through to MaxBytesReader.
+	maxSize := a.maxUploadCap()
+	if r.ContentLength > maxSize {
+		jsonFail(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
 	expiresAt := time.Now().UTC().Add(time.Duration(ttlDays) * 24 * time.Hour)
 	fn := generateFilename()
 	// The signed token is the public URL component. Persist it so the api's
@@ -100,27 +109,31 @@ func (a *App) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		opts.ContentDisposition = fmt.Sprintf(`attachment; filename="%s"`, escapeFilename(filename))
 	}
 
-	bw, err := a.Bucket.NewWriter(r.Context(), fn, opts)
+	// writeCtx is canceled when the copy fails so Close aborts the upload
+	// instead of committing a partial object. deleteObject still runs in case
+	// the driver already flushed bytes. A successful upload closes the writer
+	// before writeCtx is canceled.
+	writeCtx, cancelWrite := context.WithCancel(r.Context())
+	defer cancelWrite()
+
+	bw, err := a.Bucket.NewWriter(writeCtx, fn, opts)
 	if err != nil {
 		slog.Error("upload file", "error", err)
 		jsonFail(w, "failed to upload", http.StatusInternalServerError)
 		return
 	}
-	n, err := io.Copy(bw, r.Body)
+	// Cap a chunked or oversized body at maxSize. MaxBytesReader returns
+	// *http.MaxBytesError once another byte would pass the cap, after handing
+	// back only the allowed prefix. No files row is inserted on this path.
+	n, err := io.Copy(bw, http.MaxBytesReader(w, r.Body, maxSize))
 	if err != nil {
+		cancelWrite()
 		_ = bw.Close()
-		// Close finalizes whatever bytes already streamed, so a mid-stream
-		// failure can leave a partial (or 0-byte) object behind with no DB row.
-		// Remove it for the same reason as the empty-upload case below — GC is
-		// DB-driven and would never reclaim a rowless object. Delete on a
-		// cancellation-detached context: a copy error is usually a client
-		// disconnect, which already canceled r.Context(), and reusing it here
-		// would fail the cleanup and leak the partial object.
-		delCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
-		if derr := a.Bucket.Delete(delCtx, fn); derr != nil && gcerrors.Code(derr) != gcerrors.NotFound {
-			slog.Error("delete partial upload", "fn", fn, "error", derr)
+		a.deleteObject(r, fn)
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			jsonFail(w, "file too large", http.StatusRequestEntityTooLarge)
+			return
 		}
-		cancel()
 		slog.Error("upload file", "error", err)
 		jsonFail(w, "failed to upload", http.StatusInternalServerError)
 		return

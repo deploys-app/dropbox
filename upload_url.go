@@ -69,6 +69,15 @@ const (
 	uploadTokenDomain = "dropbox-upload-grant\n"
 )
 
+// maxUploadCap is the byte cap shared by POST / and signed-upload grants.
+// A non-positive MaxUploadSize means unset and falls back to defaultMaxUploadSize.
+func (a *App) maxUploadCap() int64 {
+	if a.MaxUploadSize > 0 {
+		return a.MaxUploadSize
+	}
+	return defaultMaxUploadSize
+}
+
 // uploadGrant is the signed, self-describing capability carried in an upload
 // token. Short JSON keys keep the token compact.
 type uploadGrant struct {
@@ -166,10 +175,7 @@ func (a *App) uploadURLHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Size bounds, enforced at upload time. maxSize is clamped to the service
 	// cap; minSize never drops below 1 so an upload URL can't accept 0 bytes.
-	maxCap := a.MaxUploadSize
-	if maxCap <= 0 {
-		maxCap = defaultMaxUploadSize
-	}
+	maxCap := a.maxUploadCap()
 	maxSize := req.MaxSize
 	if maxSize <= 0 || maxSize > maxCap {
 		maxSize = maxCap
