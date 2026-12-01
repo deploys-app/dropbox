@@ -148,15 +148,21 @@ func (a *App) uploadHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	uploadCount.WithLabelValues(authResult.Project.ID).Inc()
-	uploadBytes.WithLabelValues(authResult.Project.ID).Add(float64(n))
-
 	if _, err := pgctx.Exec(r.Context(), `
 		INSERT INTO files (fn, project_id, size, filename, ttl, expires_at, token)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, fn, authResult.Project.ID, n, filename, ttlDays, expiresAt, token); err != nil {
+		// The INSERT did not commit, so GC (which only selects rows) would
+		// never reclaim this object. Delete it and fail the request — a
+		// download URL here would serve bytes that never expire.
 		slog.Error("insert file metadata", "error", err)
+		a.deleteObject(r, fn)
+		jsonFail(w, "failed to upload", http.StatusInternalServerError)
+		return
 	}
+
+	uploadCount.WithLabelValues(authResult.Project.ID).Inc()
+	uploadBytes.WithLabelValues(authResult.Project.ID).Add(float64(n))
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{

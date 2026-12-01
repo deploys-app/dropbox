@@ -530,6 +530,39 @@ func TestUploadDirect_ExpiredToken(t *testing.T) {
 	}
 }
 
+func TestUploadDirect_MetadataInsertFailure(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	resp := issueUploadURL(t, app, db, uploadURLRequest{Project: "p", MaxSize: 100})
+	token := uploadTokenOf(t, resp.Result.UploadURL)
+
+	if _, err := db.DB.ExecContext(context.Background(), `DROP TABLE files`); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doPut(t, app, db, token, "", "hello")
+	raw := w.Body.String()
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (%s)", w.Code, raw)
+	}
+	var fr failResp
+	if err := json.Unmarshal([]byte(raw), &fr); err != nil {
+		t.Fatal(err)
+	}
+	if fr.OK || fr.Error.Message != "failed to upload" {
+		t.Fatalf("got ok=%v msg=%q, want failed to upload", fr.OK, fr.Error.Message)
+	}
+	if strings.Contains(raw, "downloadUrl") {
+		t.Errorf("response leaked a downloadUrl: %s", raw)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (insert failure must delete the object)", n)
+	}
+}
+
 func TestUploadDirect_ReplayUpserts(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)

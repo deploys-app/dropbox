@@ -343,10 +343,13 @@ func (a *App) uploadDirectHandler(w http.ResponseWriter, r *http.Request) {
 			size = excluded.size,
 			expires_at = excluded.expires_at
 	`, g.FN, g.ProjectID, n, g.Filename, g.TTL, expiresAt, downloadToken); err != nil {
-		// Match the direct upload handler: the bytes are safely stored, so log
-		// and still return success rather than lose the upload. The file serves
-		// via the no-row fallback (no expiry enforced) until an operator notices.
+		// The upsert did not commit. GC only selects rows, so a rowless object
+		// would be served with no expiry. Delete it and fail — no download URL.
+		// A replay whose upsert fails removes the object too; the caller can retry.
 		slog.Error("insert file metadata", "error", err)
+		a.deleteObject(r, g.FN)
+		jsonFail(w, "failed to upload", http.StatusInternalServerError)
+		return
 	}
 
 	// Clear any cached negative for this fn: a download attempted before the
