@@ -25,7 +25,7 @@ Standard Go HTTP server (not Cloudflare Workers) serving as a temporary file upl
 - `base_url` — download URL prefix (default: `https://dropbox.deploys.app/files/`)
 - `api_endpoint` — deploys.app API base URL (default: `https://api.deploys.app`, override with internal address in production)
 - `cdn_base_url` — full URL prefix (including scheme and trailing slash, e.g. `https://cdn.example.com/`). When set, `GET /files/{token}` records the download metric (counted against `attrs.Size`) and 307-redirects to `{cdn_base_url}{token}`. The CDN edge is expected to fetch its origin at `https://dropbox.deploys.app/_cdn/{token}`, which streams the file (no auth, no metrics) after re-verifying the same HMAC. Each `/_cdn` response sets `Cache-Control` for the edge: success uses `public, max-age={remaining TTL}, immutable` so the edge cache lines up with the file's actual lifetime; 410/404 for known-dead URLs use `public, max-age=3600` so repeat probes are absorbed at the edge; invalid tokens get no `Cache-Control` because each garbage URL is unique and caching just burns edge slots. In-cluster callers (private/loopback/link-local `X-Real-Ip`) bypass the redirect and stream directly. Unset = original streaming behavior.
-- `max_upload_size` — cap in bytes on the `maxSize` a signed-upload URL (`POST /uploads`) will accept. Unset/`0` falls back to `defaultMaxUploadSize` (5 GiB).
+- `max_upload_size` — cap in bytes on a direct `POST /` body and on the `maxSize` a signed-upload URL (`POST /uploads`) will accept. Unset/`0` falls back to `defaultMaxUploadSize` (5 GiB). A known `Content-Length` over the cap is rejected with HTTP 413 before any write; a chunked body is cut off at the same cap, the partial object is deleted, and no `files` row is inserted.
 - `PORT` — listen port (default: `8080`)
 - `log_level` — slog level (default: info)
 
@@ -40,7 +40,7 @@ Standard Go HTTP server (not Cloudflare Workers) serving as a temporary file upl
 2. Authorize via `checkAuth()` in `auth.go`
 3. Parse TTL (1–365 days, default 1) and optional filename the same way
 4. Generate a 24-char alphanumeric `fn` (`generateFilename`, rejection-sampled to stay unbiased)
-5. Stream body to GCS with cache-control and optional content-disposition, keyed by `fn`
+5. Stream body to GCS with cache-control and optional content-disposition, keyed by `fn`, capped at `max_upload_size` (default 5 GiB). Over-cap uploads return HTTP 413 and leave no object or row.
 6. Insert metadata into PostgreSQL via `pgctx.Exec`
 7. Return JSON: `{"ok": true, "result": {"downloadUrl": "{base_url}{fn}-{sig}", "expiresAt": "..."}}`
 
