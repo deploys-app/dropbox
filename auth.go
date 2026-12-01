@@ -29,12 +29,9 @@ type AuthResult struct {
 }
 
 func checkAuth(ctx context.Context, auth, project, projectID string) AuthResult {
+	// A missing Authorization header is never a project. Do not call the API.
 	if auth == "" {
-		// TODO: remove after alpha
-		return AuthResult{
-			Authorized: true,
-			Project:    Project{ID: "alpha", Project: "alpha"},
-		}
+		return AuthResult{}
 	}
 	if project == "" && projectID == "" {
 		return AuthResult{}
