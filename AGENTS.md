@@ -52,8 +52,8 @@ Standard Go HTTP server (not Cloudflare Workers) serving as a temporary file upl
 The whole feature is HMAC + memblob-streamable, so it is fully testable with the in-memory bucket — no signer seam, no IAM grant. **Schema:** adds `create unique index files_fn_key on files (fn)` (`schema/04_fn_unique.sql` + `schema.sql`) — `fn` was previously unindexed, so `lookupFile` and the upsert filtered on `fn` with a full table scan (which, under SERIALIZABLE, also serialized concurrent uploads); apply it out-of-band in prod. Trade-off vs a GCS pre-signed URL: upload bandwidth flows through these pods. Accepted residuals (best-effort/bounded, not bugs): `upload_count`/`upload_bytes` may over-count a replayed PUT (observability only — `files.size` stays correct); two *concurrent* PUTs of the same token with *different* bodies can leave the stored object and the recorded size momentarily divergent; the upload token, like the download token, rides in the URL path and so appears in access logs for its ≤1h life.
 
 **Auth (`auth.go`):**
-- No `Authorization` header → alpha mode, project ID hardcoded as `"alpha"` (TODO: remove)
-- With token → POST to `https://api.deploys.app/me.authorized` for `dropbox.upload` permission, checking `authorized` + `billingAccount.active`
+- No `Authorization` header → unauthorized. The API is not called.
+- With a token → POST to `https://api.deploys.app/me.authorized` for `dropbox.upload` permission, checking `authorized` + `billingAccount.active`
 - Results cached in-process for 30 seconds via `cachestore`; the external call is wrapped in `sf.Do` so concurrent uploads from the same caller collapse to one round-trip at the cache-miss edge.
 
 **DDoS protection ladder:** see `fileHandler` / `cdnFileHandler` in `files.go`. In order from cheapest to most expensive:

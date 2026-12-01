@@ -887,13 +887,15 @@ func TestJSONFail(t *testing.T) {
 func TestApp_AuthFallsThroughToCheckAuth(t *testing.T) {
 	t.Parallel()
 	// When App.checkAuth is nil, App.auth should call the package-level checkAuth.
-	// Easiest probe: alpha-mode (empty auth header) -> authorized with project "alpha".
+	token := "Bearer " + t.Name()
+	registerAuthMock(t, token, jsonAuthMock(true, true))
+
 	app := &App{}
-	res := app.auth(context.Background(), "", "", "")
+	res := app.auth(t.Context(), token, "myproject", "")
 	if !res.Authorized {
-		t.Fatal("expected authorized via package checkAuth alpha mode")
+		t.Fatal("expected App.auth to call package checkAuth")
 	}
-	if res.Project.ID != "alpha" {
-		t.Errorf("project ID = %q, want alpha", res.Project.ID)
+	if res.Project.ID != "proj-123" {
+		t.Errorf("project ID = %q, want proj-123", res.Project.ID)
 	}
 }

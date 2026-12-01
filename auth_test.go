@@ -59,14 +59,25 @@ func jsonAuthMock(authorized, billingActive bool) http.HandlerFunc {
 	}
 }
 
-func TestCheckAuth_AlphaMode(t *testing.T) {
+func TestCheckAuth_MissingAuth(t *testing.T) {
 	t.Parallel()
-	result := checkAuth(context.Background(), "", "", "")
-	if !result.Authorized {
-		t.Fatal("expected authorized in alpha mode (no auth header)")
+	// If the empty header reached the API, this mock would authorize it.
+	registerAuthMock(t, "", jsonAuthMock(true, true))
+
+	cases := []struct {
+		project   string
+		projectID string
+	}{
+		{},
+		{project: "myproject"},
+		{projectID: "proj-123"},
+		{project: "myproject", projectID: "proj-123"},
 	}
-	if result.Project.ID != "alpha" {
-		t.Errorf("project ID = %q, want alpha", result.Project.ID)
+	for _, tc := range cases {
+		result := checkAuth(t.Context(), "", tc.project, tc.projectID)
+		if result.Authorized || result.Project != (Project{}) {
+			t.Fatalf("project=%q projectID=%q: got %+v, want unauthorized", tc.project, tc.projectID, result)
+		}
 	}
 }
 
