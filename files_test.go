@@ -172,7 +172,14 @@ func TestFileHandler_DefaultDownloadHeaders(t *testing.T) {
 			if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
 				t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
 			}
-			if cc := w.Header().Get("Cache-Control"); cc != "" {
+			cc := w.Header().Get("Cache-Control")
+			if tc.name == "cdn" {
+				// The row has expires_at, so the edge policy is the remaining
+				// TTL even when the object stored no Cache-Control.
+				if !strings.HasPrefix(cc, "public, max-age=") || !strings.HasSuffix(cc, ", immutable") {
+					t.Errorf("Cache-Control = %q, want remaining-TTL policy", cc)
+				}
+			} else if cc != "" {
 				t.Errorf("Cache-Control = %q, want empty when none set", cc)
 			}
 		})
@@ -199,6 +206,7 @@ func TestFileHandler_InlineDispositionForcedToAttachment(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	token := signedToken(fn)
 	r := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
