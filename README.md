@@ -25,7 +25,7 @@ Docker image is built and pushed automatically on push to `main`. See `.github/w
 |---------------|----------------------------------------------------------|
 | `db_url`      | PostgreSQL connection string                             |
 | `bucket_name` | GCS bucket name                                          |
-| `sign_key`    | HMAC key for signing download tokens. Rotating invalidates every outstanding URL. |
+| `sign_key`    | HMAC key for signing download and upload tokens. Must be non-empty; the process refuses to start when it is unset or empty. Rotating invalidates every outstanding URL. |
 | `base_url`    | Download URL prefix (default: `https://dropbox.deploys.app/files/`) |
 | `internal_secret` | Bearer token required by `POST /internal/gc`. When unset, the endpoint rejects every request. |
 | `max_upload_size` | Cap (bytes) on a `POST /` body and on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |

@@ -19,7 +19,7 @@ Standard Go HTTP server (not Cloudflare Workers) serving as a temporary file upl
 **Environment variables (required):**
 - `db_url` — PostgreSQL connection string
 - `bucket_name` — GCS bucket name
-- `sign_key` — HMAC key for signing download tokens (`handler.go:signFilename`). Rotating it invalidates every outstanding URL — that's the right behavior if a key leaks.
+- `sign_key` — HMAC key for signing download and upload tokens (`loadSignKey` in `main.go`). Must be non-empty. A missing variable aborts startup; an empty value logs `sign_key is empty` and exits. Rotating it invalidates every outstanding URL — that's the right behavior if a key leaks.
 
 **Environment variables (optional):**
 - `base_url` — download URL prefix (default: `https://dropbox.deploys.app/files/`)
