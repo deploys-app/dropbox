@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -240,15 +241,13 @@ func (a *App) streamFile(w http.ResponseWriter, r *http.Request, fn string, attr
 	if attrs.CacheControl != "" && w.Header().Get("Cache-Control") == "" {
 		w.Header().Set("Cache-Control", attrs.CacheControl)
 	}
-	if attrs.ContentDisposition != "" {
-		w.Header().Set("Content-Disposition", attrs.ContentDisposition)
-	}
-	// Set Content-Type up front so ServeContent uses it verbatim instead of
-	// sniffing (a sniff would cost an extra range read at offset 0). With no
-	// stored type, ServeContent falls back to sniffing the first 512 bytes.
-	if attrs.ContentType != "" {
-		w.Header().Set("Content-Type", attrs.ContentType)
-	}
+	// Force a download on this origin. A stored inline disposition is rebuilt
+	// as attachment (filename kept when it parses). A missing content type
+	// becomes octet-stream so ServeContent does not sniff the body, and
+	// nosniff stops the browser from sniffing the declared type.
+	w.Header().Set("Content-Disposition", attachmentDisposition(filenameFromDisposition(attrs.ContentDisposition)))
+	w.Header().Set("Content-Type", cmp.Or(attrs.ContentType, defaultContentType))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	rs := &blobReadSeeker{ctx: r.Context(), bucket: a.Bucket, key: fn, size: attrs.Size}
 	defer rs.Close()

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -103,10 +104,9 @@ func (a *App) uploadHandler(w http.ResponseWriter, r *http.Request) {
 	token := makeToken(a.SignKey, fn)
 
 	opts := &blob.WriterOptions{
-		CacheControl: "public, max-age=86400",
-	}
-	if filename != "" {
-		opts.ContentDisposition = fmt.Sprintf(`attachment; filename="%s"`, escapeFilename(filename))
+		CacheControl:       "public, max-age=86400",
+		ContentType:        defaultContentType,
+		ContentDisposition: attachmentDisposition(filename),
 	}
 
 	// writeCtx is canceled when the copy fails so Close aborts the upload
@@ -272,8 +272,44 @@ func parseToken(key []byte, token string) (string, bool) {
 	return fn, true
 }
 
+// defaultContentType is stored and served when the caller did not choose a
+// media type. Leaving it empty makes the blob writer and http.ServeContent
+// sniff the body and can mark HTML as text/html on this origin.
+const defaultContentType = "application/octet-stream"
+
+// attachmentDisposition is a Content-Disposition value that always forces a
+// download. A non-empty filename is included as one quoted parameter.
+func attachmentDisposition(filename string) string {
+	filename = escapeFilename(filename)
+	if filename == "" {
+		return "attachment"
+	}
+	return fmt.Sprintf(`attachment; filename="%s"`, filename)
+}
+
+// filenameFromDisposition returns the filename parameter of a stored
+// Content-Disposition. Unparsable values and values without a filename
+// return "" so the caller can still emit a bare attachment.
+func filenameFromDisposition(v string) string {
+	if v == "" {
+		return ""
+	}
+	_, params, err := mime.ParseMediaType(v)
+	if err != nil {
+		return ""
+	}
+	return params["filename"]
+}
+
 func escapeFilename(s string) string {
-	return strings.ReplaceAll(s, `"`, "")
+	return strings.Map(func(r rune) rune {
+		// Drop quotes, backslashes, and controls so the name stays inside
+		// one quoted filename parameter.
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func firstNonEmpty(vals ...string) string {

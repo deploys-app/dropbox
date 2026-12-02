@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -286,12 +286,10 @@ func (a *App) uploadDirectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opts := &blob.WriterOptions{CacheControl: "public, max-age=86400"}
-	if g.ContentType != "" {
-		opts.ContentType = g.ContentType
-	}
-	if g.Filename != "" {
-		opts.ContentDisposition = fmt.Sprintf(`attachment; filename="%s"`, escapeFilename(g.Filename))
+	opts := &blob.WriterOptions{
+		CacheControl:       "public, max-age=86400",
+		ContentType:        cmp.Or(g.ContentType, defaultContentType),
+		ContentDisposition: attachmentDisposition(g.Filename),
 	}
 
 	bw, err := a.Bucket.NewWriter(r.Context(), g.FN, opts)

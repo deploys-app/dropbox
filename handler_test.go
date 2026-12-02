@@ -621,8 +621,11 @@ func TestUpload_FilenameFromQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(attrs.ContentDisposition, `filename="report.pdf"`) {
-		t.Errorf("bucket Content-Disposition = %q, want to contain filename=\"report.pdf\"", attrs.ContentDisposition)
+	if attrs.ContentDisposition != `attachment; filename="report.pdf"` {
+		t.Errorf("bucket Content-Disposition = %q", attrs.ContentDisposition)
+	}
+	if attrs.ContentType != defaultContentType {
+		t.Errorf("bucket Content-Type = %q, want %s", attrs.ContentType, defaultContentType)
 	}
 }
 
@@ -651,8 +654,8 @@ func TestUpload_FilenameFromHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(attrs.ContentDisposition, `filename="report.pdf"`) {
-		t.Errorf("bucket Content-Disposition = %q, want to contain filename=\"report.pdf\"", attrs.ContentDisposition)
+	if attrs.ContentDisposition != `attachment; filename="report.pdf"` {
+		t.Errorf("bucket Content-Disposition = %q", attrs.ContentDisposition)
 	}
 }
 
@@ -685,31 +688,59 @@ func TestUpload_FilenameWithQuotesEscaped(t *testing.T) {
 	}
 }
 
-func TestUpload_NoFilenameNoContentDisposition(t *testing.T) {
+func TestUpload_NoFilenameStoresDownloadHeaders(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
 	app := newTestApp(bkt, authorized)
 
-	body := strings.NewReader("data")
-	r := httptest.NewRequest(http.MethodPost, "/", body)
+	const html = "<!DOCTYPE html><html><body><script>alert(1)</script></body></html>"
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(html))
 	r = r.WithContext(db.Ctx())
-	r.ContentLength = 4
+	r.ContentLength = int64(len(html))
+	r.Header.Set("Content-Type", "text/html")
 	w := httptest.NewRecorder()
 	app.uploadHandler(w, r)
 
 	var resp uploadResp
 	json.NewDecoder(w.Body).Decode(&resp)
+	if !resp.OK {
+		t.Fatalf("upload failed: %s", w.Body.String())
+	}
 	fn := tokenToFn(t, resp.Result.DownloadURL)
 	attrs, err := bkt.Attributes(t.Context(), fn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attrs.ContentDisposition != "" {
-		t.Errorf("Content-Disposition = %q, want empty when no filename provided", attrs.ContentDisposition)
+	if attrs.ContentDisposition != "attachment" {
+		t.Errorf("Content-Disposition = %q, want attachment", attrs.ContentDisposition)
+	}
+	if attrs.ContentType != defaultContentType {
+		t.Errorf("Content-Type = %q, want %s (request type must not be stored or sniffed)", attrs.ContentType, defaultContentType)
 	}
 	if attrs.CacheControl != "public, max-age=86400" {
 		t.Errorf("Cache-Control = %q, want public, max-age=86400", attrs.CacheControl)
+	}
+
+	token := strings.TrimPrefix(resp.Result.DownloadURL, app.BaseURL)
+	dr := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
+	dr = dr.WithContext(db.Ctx())
+	dw := httptest.NewRecorder()
+	app.routes().ServeHTTP(dw, dr)
+	if dw.Code != http.StatusOK {
+		t.Fatalf("download status = %d, want 200 (%s)", dw.Code, dw.Body.String())
+	}
+	if dw.Body.String() != html {
+		t.Errorf("download body = %q", dw.Body.String())
+	}
+	if ct := dw.Header().Get("Content-Type"); ct != defaultContentType {
+		t.Errorf("download Content-Type = %q, want %s", ct, defaultContentType)
+	}
+	if cd := dw.Header().Get("Content-Disposition"); cd != "attachment" {
+		t.Errorf("download Content-Disposition = %q, want attachment", cd)
+	}
+	if xn := dw.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("download X-Content-Type-Options = %q, want nosniff", xn)
 	}
 }
 
@@ -1024,10 +1055,46 @@ func TestEscapeFilename(t *testing.T) {
 		{`"quoted"`, "quoted"},
 		{"", ""},
 		{`"`, ""},
+		{`a\b`, "ab"},
+		{"a\r\nb.txt", "ab.txt"},
+		{"a\x00b", "ab"},
 	}
 	for _, tc := range cases {
 		if got := escapeFilename(tc.in); got != tc.want {
 			t.Errorf("escapeFilename(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestAttachmentDisposition(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ in, want string }{
+		{"", "attachment"},
+		{`"`, "attachment"},
+		{"report.pdf", `attachment; filename="report.pdf"`},
+		{`say "hi".txt`, `attachment; filename="say hi.txt"`},
+		{"a\r\nb.txt", `attachment; filename="ab.txt"`},
+	}
+	for _, tc := range cases {
+		if got := attachmentDisposition(tc.in); got != tc.want {
+			t.Errorf("attachmentDisposition(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFilenameFromDisposition(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"attachment", ""},
+		{"inline", ""},
+		{`attachment; filename="hello.txt"`, "hello.txt"},
+		{`inline; filename="page.html"`, "page.html"},
+		{"not a disposition", ""},
+	}
+	for _, tc := range cases {
+		if got := filenameFromDisposition(tc.in); got != tc.want {
+			t.Errorf("filenameFromDisposition(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
