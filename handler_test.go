@@ -466,6 +466,43 @@ func TestUpload_Success(t *testing.T) {
 	}
 }
 
+func TestUpload_MetadataInsertFailure(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	// Drop the table so the INSERT fails after the object is written.
+	if _, err := db.DB.ExecContext(context.Background(), `DROP TABLE files`); err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.NewReader("hello world")
+	r := httptest.NewRequest(http.MethodPost, "/", body)
+	r = r.WithContext(db.Ctx())
+	r.ContentLength = int64(len("hello world"))
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	raw := w.Body.String()
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (%s)", w.Code, raw)
+	}
+	var resp failResp
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK || resp.Error.Message != "failed to upload" {
+		t.Fatalf("got ok=%v msg=%q, want failed to upload", resp.OK, resp.Error.Message)
+	}
+	if strings.Contains(raw, "downloadUrl") {
+		t.Errorf("response leaked a downloadUrl: %s", raw)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (insert failure must delete the object)", n)
+	}
+}
+
 func TestUpload_TTL(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
