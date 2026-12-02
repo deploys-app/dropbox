@@ -14,9 +14,14 @@ import (
 var apiEndpoint = "https://api.deploys.app"
 
 const (
-	cacheTTL   = 30 * time.Second
-	permission = "dropbox.upload"
+	cacheTTL          = 30 * time.Second
+	permission        = "dropbox.upload"
+	authClientTimeout = 10 * time.Second
 )
+
+// authClient limits how long /me.authorized can run. The request context
+// cancels the call earlier when the caller disconnects.
+var authClient = &http.Client{Timeout: authClientTimeout}
 
 type Project struct {
 	ID      string
@@ -68,7 +73,7 @@ func checkAuth(ctx context.Context, auth, project, projectID string) AuthResult 
 		req.Header.Set("Authorization", auth)
 		req.Header.Set("Content-Type", "application/json")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := authClient.Do(req)
 		if err != nil {
 			// Don't cache transport failures — let the next caller retry.
 			return AuthResult{}, nil
