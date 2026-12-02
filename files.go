@@ -64,14 +64,12 @@ func (a *App) fileHandler(w http.ResponseWriter, r *http.Request) {
 	// Check the DB *before* touching GCS so a DDoS against an expired or
 	// unknown fn is absorbed by the in-process cache (60s TTL) instead of
 	// becoming one billed Bucket.Attributes call per request.
-	meta, err := lookupFile(r.Context(), fn)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	// No row: this is not a file we will serve. Falling through would publish
-	// an object GC can never reclaim, with no expiry.
-	if !meta.Found {
+	meta, lookupErr := lookupFile(r.Context(), fn)
+	// Confirmed miss: no row, so this object must not be served. A lookup
+	// error is different — the database is down, and the row may exist.
+	// Serve the bucket object in that case. The error is not cached, so
+	// the next request retries the row check.
+	if lookupErr == nil && !meta.Found {
 		http.NotFound(w, r)
 		return
 	}
@@ -89,17 +87,25 @@ func (a *App) fileHandler(w http.ResponseWriter, r *http.Request) {
 	attrs, err := a.Bucket.Attributes(r.Context(), fn)
 	if err != nil {
 		if gcerrors.Code(err) == gcerrors.NotFound {
-			// Cache the negative so a flood against the same dead fn
-			// doesn't re-bill a Class B op per request. Safe even in the
-			// rare orphan case (Found=true, bucket gone): the file is
-			// unreachable either way until an operator cleans it up.
-			meta.BucketMissing = true
-			cachestore.Set(fileCacheKey(fn), meta, &cachestore.SetOptions{TTL: fileMetaCacheTTL})
+			// Cache the negative only after a confirmed row. A lookup error
+			// leaves Found unset; storing that would look like a confirmed
+			// miss for the whole TTL and hide the object once the database
+			// is back.
+			if lookupErr == nil {
+				meta.BucketMissing = true
+				cachestore.Set(fileCacheKey(fn), meta, &cachestore.SetOptions{TTL: fileMetaCacheTTL})
+			}
 			http.NotFound(w, r)
 			return
 		}
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
+	}
+
+	// No expiry was read. Don't let a shared cache keep this response for
+	// the bucket's long max-age.
+	if lookupErr != nil {
+		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", int(fileMetaCacheTTL.Seconds())))
 	}
 
 	// When a CDN is configured and the caller is not in-cluster, record the
@@ -110,8 +116,12 @@ func (a *App) fileHandler(w http.ResponseWriter, r *http.Request) {
 	// the bill is an over-approximation; that matches the registry pattern
 	// and is what /_internal/calculate-dropbox-usages assumes.
 	if a.CDNBaseURL != "" && !isInternalClient(r) {
-		downloadCount.WithLabelValues(meta.ProjectID).Inc()
-		egressBytes.WithLabelValues(meta.ProjectID).Add(float64(attrs.Size))
+		// Skip metrics when the lookup failed: ProjectID is unknown, and an
+		// empty label would open a new series for the outage.
+		if meta.ProjectID != "" {
+			downloadCount.WithLabelValues(meta.ProjectID).Inc()
+			egressBytes.WithLabelValues(meta.ProjectID).Add(float64(attrs.Size))
+		}
 		http.Redirect(w, r, a.CDNBaseURL+token, http.StatusTemporaryRedirect)
 		return
 	}
@@ -141,6 +151,8 @@ const cdnDeadResponseTTL = time.Hour
 //   - missing row (404): no Cache-Control. POST /uploads returns the
 //     download URL before the PUT writes the row, so this 404 can become
 //     a 200 moments later; a long edge cache would pin the miss.
+//   - lookup error (200): public, max-age=60. The row was not read, so
+//     the edge must not keep the body for the file's full lifetime.
 //   - invalid token (404): no Cache-Control. Every garbage token is a
 //     unique URL, so caching doesn't reduce origin load and would just
 //     burn edge cache slots on attacker traffic.
@@ -157,13 +169,10 @@ func (a *App) cdnFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta, err := lookupFile(r.Context(), fn)
-	if err != nil {
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	// Same gate as fileHandler. No Cache-Control: see the comment above.
-	if !meta.Found {
+	meta, lookupErr := lookupFile(r.Context(), fn)
+	// Same gate as fileHandler: 404 only a confirmed miss. A lookup error
+	// still streams the object so the edge can fill while the database is down.
+	if lookupErr == nil && !meta.Found {
 		http.NotFound(w, r)
 		return
 	}
@@ -181,9 +190,13 @@ func (a *App) cdnFileHandler(w http.ResponseWriter, r *http.Request) {
 	attrs, err := a.Bucket.Attributes(r.Context(), fn)
 	if err != nil {
 		if gcerrors.Code(err) == gcerrors.NotFound {
-			meta.BucketMissing = true
-			cachestore.Set(fileCacheKey(fn), meta, &cachestore.SetOptions{TTL: fileMetaCacheTTL})
-			setDeadCacheControl(w)
+			// Same rule as fileHandler: a lookup error is not a confirmed
+			// miss, and a 1h edge cache would pin that 404.
+			if lookupErr == nil {
+				meta.BucketMissing = true
+				cachestore.Set(fileCacheKey(fn), meta, &cachestore.SetOptions{TTL: fileMetaCacheTTL})
+				setDeadCacheControl(w)
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -193,8 +206,11 @@ func (a *App) cdnFileHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Pre-set Cache-Control so streamFile's attrs.CacheControl fallback
 	// doesn't overwrite it. A NULL expires_at leaves this unset so the
-	// bucket's value applies.
-	if !meta.ExpiresAt.IsZero() {
+	// bucket's value applies. A lookup error has no expiry to enforce, so
+	// keep the edge cache short and recheck once the database answers.
+	if lookupErr != nil {
+		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", int(fileMetaCacheTTL.Seconds())))
+	} else if !meta.ExpiresAt.IsZero() {
 		remaining := max(time.Until(meta.ExpiresAt), 0)
 		w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d, immutable", int(remaining.Seconds())))
 	}

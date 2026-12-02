@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/acoshift/pgsql/pgctx"
+	"github.com/moonrhythm/cachestore"
 	"gocloud.dev/blob"
 )
 
@@ -1019,7 +1020,7 @@ func TestCDNFileHandler_MissingMetadataIsNotFound(t *testing.T) {
 	}
 }
 
-func TestFileHandler_LookupErrorDoesNotServe(t *testing.T) {
+func TestFileHandler_LookupErrorStillServes(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
@@ -1029,8 +1030,8 @@ func TestFileHandler_LookupErrorDoesNotServe(t *testing.T) {
 	const body = "secret bytes"
 	writeObject(t, bkt, fn, "text/plain", []byte(body))
 	insertLiveFile(t, db.Ctx(), fn)
-	// Close the pool so lookup fails. A DB error is not a confirmed miss:
-	// the handler must not serve the object and must not cache a 404.
+	// Close the pool so lookup fails. A database outage is not a confirmed
+	// miss: the download must still return the object.
 	db.DB.Close()
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
@@ -1039,11 +1040,75 @@ func TestFileHandler_LookupErrorDoesNotServe(t *testing.T) {
 	w := httptest.NewRecorder()
 	app.fileHandler(w, r)
 
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500", w.Code)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
 	}
-	if strings.Contains(w.Body.String(), body) {
-		t.Errorf("body served the object on a lookup error: %q", w.Body.String())
+	if got := w.Body.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Errorf("Cache-Control = %q, want public, max-age=60", cc)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error was cached")
+	}
+}
+
+func TestCDNFileHandler_LookupErrorStillServes(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("cdnlookuperr")
+	const body = "origin during outage"
+	writeObject(t, bkt, fn, "text/plain", []byte(body))
+	insertLiveFile(t, db.Ctx(), fn)
+	db.DB.Close()
+
+	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.cdnFileHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+	// No expires_at was read, so the edge must not keep this response for
+	// the bucket's long max-age.
+	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Errorf("Cache-Control = %q, want public, max-age=60", cc)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error was cached")
+	}
+}
+
+func TestFileHandler_LookupErrorMissingObjectNotCached(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("lookupmiss")
+	insertLiveFile(t, db.Ctx(), fn)
+	db.DB.Close()
+
+	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.fileHandler(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error plus a missing object was cached as a miss")
 	}
 }
 
