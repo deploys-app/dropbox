@@ -70,8 +70,8 @@ func main() {
 		InternalSecret: config.String("internal_secret"),
 		// Rotating sign_key invalidates outstanding URLs.
 		SignKey: signKey,
-		// max_upload_size caps the maxSize a signed-upload URL will accept
-		// (bytes). Unset/<=0 falls back to defaultMaxUploadSize.
+		// max_upload_size caps POST / and the maxSize a signed-upload URL will
+		// accept (bytes). Unset/<=0 falls back to defaultMaxUploadSize.
 		MaxUploadSize: config.Int64Default("max_upload_size", 0),
 	}
 

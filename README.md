@@ -27,8 +27,8 @@ Docker image is built and pushed automatically on push to `main`. See `.github/w
 | `bucket_name` | GCS bucket name                                          |
 | `sign_key`    | HMAC key for signing download and upload tokens. Must be non-empty; the process refuses to start when it is unset or empty. Rotating invalidates every outstanding URL. |
 | `base_url`    | Download URL prefix (default: `https://dropbox.deploys.app/files/`) |
-| `internal_secret` | Bearer token guarding `POST /internal/gc`. When unset, the endpoint is unauthenticated. |
-| `max_upload_size` | Cap (bytes) on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
+| `internal_secret` | Bearer token required by `POST /internal/gc`. When unset, the endpoint rejects every request. |
+| `max_upload_size` | Cap (bytes) on a `POST /` body and on the `maxSize` a signed-upload URL will accept. Unset/`0` → 5 GiB. |
 | `PORT`        | Listen port (default: `8080`)                            |
 
 ---
@@ -69,7 +69,10 @@ Endpoint: https://dropbox.deploys.app/
 
 File data binary. The body must be non-empty — an upload that carries zero
 bytes (including a chunked / unknown-length request that turns out to be empty)
-is rejected with `body empty` and stores nothing.
+is rejected with `body empty` and stores nothing. A body larger than
+`max_upload_size` (default 5 GiB) is rejected with HTTP 413 and `file too large`,
+whether `Content-Length` declares the size or the body is chunked. Nothing is
+stored.
 
 #### Responses
 
@@ -94,6 +97,19 @@ is rejected with `body empty` and stores nothing.
 	"ok": false,
 	"error": {
 		"message": "api: unauthorized"
+	}
+}
+```
+
+##### Payload Too Large
+
+HTTP 413. The body exceeds `max_upload_size` (default 5 GiB). No object is stored.
+
+```json
+{
+	"ok": false,
+	"error": {
+		"message": "file too large"
 	}
 }
 ```
@@ -225,7 +241,7 @@ still `404` the file until its per-process cache expires.
 
 Deletes every file whose `expires_at` is in the past from both GCS and PostgreSQL, then returns `204 No Content`. Storage objects that are already gone are ignored, so re-running is safe. This is the only mechanism that reclaims expired files — nothing runs it on a timer inside the service, so schedule an external caller.
 
-When `internal_secret` is set, the request must carry `Authorization: Bearer <internal_secret>`; otherwise it returns `401`. Leave `internal_secret` unset only if the route is unreachable from outside the cluster.
+The request must carry `Authorization: Bearer <internal_secret>`. A missing or wrong token returns `401 Unauthorized`. When `internal_secret` is unset, every request returns `403 Forbidden` and nothing is deleted. The process still starts without the variable; set it before scheduling GC. A garbage-collection failure returns `500` with a generic body. The error detail is written to the log.
 
 ### Schedule with Cloud Scheduler
 

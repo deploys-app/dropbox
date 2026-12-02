@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,21 @@ import (
 	"testing"
 
 	"github.com/acoshift/pgsql/pgctx"
+	"github.com/moonrhythm/cachestore"
 	"gocloud.dev/blob"
 )
+
+// insertLiveFile records a non-expired metadata row. Download handlers serve
+// an object only when this row exists.
+func insertLiveFile(t *testing.T, ctx context.Context, fn string) {
+	t.Helper()
+	if _, err := pgctx.Exec(ctx, `
+		INSERT INTO files (fn, project_id, size, filename, ttl, expires_at)
+		VALUES ($1, 'proj-1', 1, '', 1, now() + interval '1 day')
+	`, fn); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestFileHandler_Success(t *testing.T) {
 	t.Parallel()
@@ -32,6 +46,7 @@ func TestFileHandler_Success(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -48,8 +63,11 @@ func TestFileHandler_Success(t *testing.T) {
 	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
 		t.Errorf("Cache-Control = %q", cc)
 	}
-	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "hello.txt") {
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="hello.txt"` {
 		t.Errorf("Content-Disposition = %q", cd)
+	}
+	if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
 	}
 	if cl := w.Header().Get("Content-Length"); cl != "11" {
 		t.Errorf("Content-Length = %q, want 11", cl)
@@ -88,6 +106,7 @@ func TestFileHandler_RouteIntegration(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -99,36 +118,106 @@ func TestFileHandler_RouteIntegration(t *testing.T) {
 	}
 }
 
-func TestFileHandler_NoHeadersWhenAttrsEmpty(t *testing.T) {
+func TestFileHandler_DefaultDownloadHeaders(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
 	app := newTestApp(bkt, authorized)
 
-	fn := validTestFn("plain")
-	bw, err := bkt.NewWriter(t.Context(), fn, nil)
+	// HTML with detection disabled leaves Content-Type empty. ServeContent
+	// would sniff that as text/html; the response must not.
+	body := []byte("<!DOCTYPE html><html><body><script>alert(1)</script></body></html>")
+	fn := validTestFn("nosniff")
+	bw, err := bkt.NewWriter(t.Context(), fn, &blob.WriterOptions{DisableContentTypeDetection: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bw.Write([]byte("plain"))
+	if _, err := bw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	insertLiveFile(t, db.Ctx(), fn)
+
+	handlers := []struct {
+		name string
+		h    func(http.ResponseWriter, *http.Request)
+		path string
+	}{
+		{"file", app.fileHandler, "/files/"},
+		{"cdn", app.cdnFileHandler, "/_cdn/"},
+	}
+	for _, tc := range handlers {
+		t.Run(tc.name, func(t *testing.T) {
+			token := signedToken(fn)
+			r := httptest.NewRequest(http.MethodGet, tc.path+token, nil)
+			r = r.WithContext(db.Ctx())
+			r.SetPathValue("token", token)
+			w := httptest.NewRecorder()
+			tc.h(w, r)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if w.Body.String() != string(body) {
+				t.Errorf("body = %q", w.Body.String())
+			}
+			if ct := w.Header().Get("Content-Type"); ct != defaultContentType {
+				t.Errorf("Content-Type = %q, want %s", ct, defaultContentType)
+			}
+			if cd := w.Header().Get("Content-Disposition"); cd != "attachment" {
+				t.Errorf("Content-Disposition = %q, want attachment", cd)
+			}
+			if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
+			}
+			if cc := w.Header().Get("Cache-Control"); cc != "" {
+				t.Errorf("Cache-Control = %q, want empty when none set", cc)
+			}
+		})
+	}
+}
+
+func TestFileHandler_InlineDispositionForcedToAttachment(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("inline")
+	bw, err := bkt.NewWriter(t.Context(), fn, &blob.WriterOptions{
+		ContentType:        "text/html",
+		ContentDisposition: `inline; filename="page.html"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bw.Write([]byte("<html>hi</html>")); err != nil {
+		t.Fatal(err)
+	}
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	token := signedToken(fn)
+	r := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
 	r = r.WithContext(db.Ctx())
-	r.SetPathValue("token", signedToken(fn))
+	r.SetPathValue("token", token)
 	w := httptest.NewRecorder()
 	app.fileHandler(w, r)
 
-	if cd := w.Header().Get("Content-Disposition"); cd != "" {
-		t.Errorf("Content-Disposition = %q, want empty when none set", cd)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
 	}
-	if cc := w.Header().Get("Cache-Control"); cc != "" {
-		t.Errorf("Cache-Control = %q, want empty when none set", cc)
+	if ct := w.Header().Get("Content-Type"); ct != "text/html" {
+		t.Errorf("Content-Type = %q, want stored text/html", ct)
 	}
-	if cl := w.Header().Get("Content-Length"); cl != "5" {
-		t.Errorf("Content-Length = %q, want 5", cl)
+	if cd := w.Header().Get("Content-Disposition"); cd != `attachment; filename="page.html"` {
+		t.Errorf("Content-Disposition = %q", cd)
+	}
+	if xn := w.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", xn)
 	}
 }
 
@@ -164,6 +253,7 @@ func TestFileHandler_Range(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fn := validTestFn(fmt.Sprintf("rng%d", i))
 			writeObject(t, bkt, fn, "text/plain", []byte(body))
+			insertLiveFile(t, db.Ctx(), fn)
 
 			r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 			r = r.WithContext(db.Ctx())
@@ -211,6 +301,7 @@ func TestCDNFileHandler_Range(t *testing.T) {
 
 	fn := validTestFn("cdnrng")
 	writeObject(t, bkt, fn, "text/plain", []byte("hello world"))
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -242,7 +333,10 @@ func TestLookupFile_FromDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := lookupFile(ctx, "lookupfile")
+	got, err := lookupFile(ctx, "lookupfile")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !got.Found {
 		t.Fatal("Found = false, want true")
 	}
@@ -253,7 +347,7 @@ func TestLookupFile_FromDB(t *testing.T) {
 		t.Errorf("Expired() = true, want false (expires_at is in the future)")
 	}
 	// Second call exercises the cache hit path.
-	if got := lookupFile(ctx, "lookupfile"); got.ProjectID != "proj-xyz" {
+	if got, err := lookupFile(ctx, "lookupfile"); err != nil || got.ProjectID != "proj-xyz" {
 		t.Errorf("ProjectID (cached) = %q, want proj-xyz", got.ProjectID)
 	}
 }
@@ -262,7 +356,10 @@ func TestLookupFile_NotFound(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 
-	got := lookupFile(db.Ctx(), "missingfile")
+	got, err := lookupFile(db.Ctx(), "missingfile")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.Found {
 		t.Errorf("Found = true, want false for missing fn")
 	}
@@ -292,12 +389,13 @@ func TestLookupFile_SingleflightCollapsesConcurrentCalls(t *testing.T) {
 
 	const N = 50
 	results := make([]fileMeta, N)
+	errs := make([]error, N)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for i := range N {
 		wg.Go(func() {
 			<-start // release all goroutines at once to maximise overlap
-			results[i] = lookupFile(ctx, fn)
+			results[i], errs[i] = lookupFile(ctx, fn)
 		})
 	}
 	close(start)
@@ -305,6 +403,9 @@ func TestLookupFile_SingleflightCollapsesConcurrentCalls(t *testing.T) {
 
 	// Correctness: every caller got the same correct result.
 	for i, r := range results {
+		if errs[i] != nil {
+			t.Errorf("results[%d] error = %v", i, errs[i])
+		}
 		if !r.Found || r.ProjectID != "proj-sf" {
 			t.Errorf("results[%d] = %+v, want Found=true ProjectID=proj-sf", i, r)
 		}
@@ -332,7 +433,10 @@ func TestLookupFile_Expired(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := lookupFile(ctx, "expiredmeta")
+	got, err := lookupFile(ctx, "expiredmeta")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !got.Found {
 		t.Fatal("Found = false, want true")
 	}
@@ -530,6 +634,7 @@ func TestFileHandler_CDNRedirect(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -568,6 +673,7 @@ func TestFileHandler_CDNInternalClientStreams(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -600,6 +706,7 @@ func TestFileHandler_CDNRedirectPublicXRealIP(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -631,6 +738,14 @@ func TestCDNFileHandler_Streams(t *testing.T) {
 	if err := bw.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// NULL expires_at: the handler must keep the bucket's Cache-Control
+	// instead of rewriting it from a TTL.
+	if _, err := pgctx.Exec(db.Ctx(), `
+		INSERT INTO files (fn, project_id, size, filename, ttl)
+		VALUES ($1, 'proj-1', 1, '', 1)
+	`, fn); err != nil {
+		t.Fatal(err)
+	}
 
 	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
@@ -655,6 +770,9 @@ func TestCDNFileHandler_NotFound(t *testing.T) {
 	app.CDNBaseURL = "https://cdn.example.com/"
 
 	fn := validTestFn("cdnnope")
+	// A row with no object is a bucket miss. A missing row 404s earlier and
+	// must not be edge-cached (see TestCDNFileHandler_MissingMetadata).
+	insertLiveFile(t, db.Ctx(), fn)
 	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
 	r = r.WithContext(db.Ctx())
 	w := httptest.NewRecorder()
@@ -845,6 +963,10 @@ func TestFileHandler_BucketMissNegativeCached(t *testing.T) {
 	app := newTestApp(bkt, authorized)
 
 	fn := validTestFn("missneg")
+	// The row exists so the handler reaches the bucket and caches that miss.
+	// Without a row the 404 would be the metadata gate, and writing the
+	// object later would still 404 for a different reason.
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r1 := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
 	r1 = r1.WithContext(db.Ctx())
@@ -887,6 +1009,7 @@ func TestCDNFileHandler_BucketMissNegativeCached(t *testing.T) {
 	app.CDNBaseURL = "https://cdn.example.com/"
 
 	fn := validTestFn("missnegcdn")
+	insertLiveFile(t, db.Ctx(), fn)
 
 	r1 := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
 	r1 = r1.WithContext(db.Ctx())
@@ -911,6 +1034,153 @@ func TestCDNFileHandler_BucketMissNegativeCached(t *testing.T) {
 	app.routes().ServeHTTP(w2, r2)
 	if w2.Code != http.StatusNotFound {
 		t.Fatalf("second request: status = %d, want 404 (negative cache must mask the out-of-band write)", w2.Code)
+	}
+}
+
+func TestFileHandler_MissingMetadataIsNotFound(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("norow")
+	const body = "orphan bytes"
+	writeObject(t, bkt, fn, "text/plain", []byte(body))
+
+	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.fileHandler(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+	if strings.Contains(w.Body.String(), body) {
+		t.Errorf("body served a rowless object: %q", w.Body.String())
+	}
+	if _, err := bkt.Attributes(t.Context(), fn); err != nil {
+		t.Errorf("serving must not delete the object: %v", err)
+	}
+}
+
+func TestCDNFileHandler_MissingMetadataIsNotFound(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("cdnnorow")
+	const body = "orphan origin"
+	writeObject(t, bkt, fn, "text/plain", []byte(body))
+
+	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	w := httptest.NewRecorder()
+	app.routes().ServeHTTP(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+	if strings.Contains(w.Body.String(), body) {
+		t.Errorf("body served a rowless object: %q", w.Body.String())
+	}
+	// A missing row can appear moments later (signed upload publishes the
+	// URL before the PUT). The edge must not pin this 404.
+	if cc := w.Header().Get("Cache-Control"); cc != "" {
+		t.Errorf("Cache-Control = %q, want empty", cc)
+	}
+}
+
+func TestFileHandler_LookupErrorStillServes(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("lookuperr")
+	const body = "secret bytes"
+	writeObject(t, bkt, fn, "text/plain", []byte(body))
+	insertLiveFile(t, db.Ctx(), fn)
+	// Close the pool so lookup fails. A database outage is not a confirmed
+	// miss: the download must still return the object.
+	db.DB.Close()
+
+	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.fileHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Errorf("Cache-Control = %q, want public, max-age=60", cc)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error was cached")
+	}
+}
+
+func TestCDNFileHandler_LookupErrorStillServes(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("cdnlookuperr")
+	const body = "origin during outage"
+	writeObject(t, bkt, fn, "text/plain", []byte(body))
+	insertLiveFile(t, db.Ctx(), fn)
+	db.DB.Close()
+
+	r := httptest.NewRequest(http.MethodGet, "/_cdn/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.cdnFileHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if got := w.Body.String(); got != body {
+		t.Errorf("body = %q, want %q", got, body)
+	}
+	// No expires_at was read, so the edge must not keep this response for
+	// the bucket's long max-age.
+	if cc := w.Header().Get("Cache-Control"); cc != "public, max-age=60" {
+		t.Errorf("Cache-Control = %q, want public, max-age=60", cc)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error was cached")
+	}
+}
+
+func TestFileHandler_LookupErrorMissingObjectNotCached(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	fn := validTestFn("lookupmiss")
+	insertLiveFile(t, db.Ctx(), fn)
+	db.DB.Close()
+
+	r := httptest.NewRequest(http.MethodGet, "/files/"+signedToken(fn), nil)
+	r = r.WithContext(db.Ctx())
+	r.SetPathValue("token", signedToken(fn))
+	w := httptest.NewRecorder()
+	app.fileHandler(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+	if _, ok := cachestore.Get[fileMeta](fileCacheKey(fn)); ok {
+		t.Error("lookup error plus a missing object was cached as a miss")
 	}
 }
 

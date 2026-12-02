@@ -312,7 +312,7 @@ func TestUploadDirect_Success(t *testing.T) {
 	if attrs.ContentType != "application/pdf" {
 		t.Errorf("object content-type = %q, want application/pdf", attrs.ContentType)
 	}
-	if !strings.Contains(attrs.ContentDisposition, `filename="doc.pdf"`) {
+	if attrs.ContentDisposition != `attachment; filename="doc.pdf"` {
 		t.Errorf("object content-disposition = %q", attrs.ContentDisposition)
 	}
 
@@ -321,6 +321,34 @@ func TestUploadDirect_Success(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(uploadBytes.WithLabelValues(pid)); got != float64(len("hello world")) {
 		t.Errorf("upload_bytes = %v, want %d", got, len("hello world"))
+	}
+}
+
+func TestUploadDirect_NoContentTypeStoresOctetStream(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	const html = "<!DOCTYPE html><html><body>hi</body></html>"
+	resp := issueUploadURL(t, app, db, uploadURLRequest{Project: "p", Filename: "page.html", MaxSize: 1000})
+	token := uploadTokenOf(t, resp.Result.UploadURL)
+
+	w := doPut(t, app, db, token, "text/html", html)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	fn := tokenToFn(t, resp.Result.DownloadURL)
+	attrs, err := bkt.Attributes(t.Context(), fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attrs.ContentType != defaultContentType {
+		t.Errorf("object content-type = %q, want %s", attrs.ContentType, defaultContentType)
+	}
+	if attrs.ContentDisposition != `attachment; filename="page.html"` {
+		t.Errorf("object content-disposition = %q", attrs.ContentDisposition)
 	}
 }
 
@@ -527,6 +555,39 @@ func TestUploadDirect_ExpiredToken(t *testing.T) {
 	}
 	if n := countObjects(t, bkt); n != 0 {
 		t.Errorf("bucket objects = %d, want 0", n)
+	}
+}
+
+func TestUploadDirect_MetadataInsertFailure(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	resp := issueUploadURL(t, app, db, uploadURLRequest{Project: "p", MaxSize: 100})
+	token := uploadTokenOf(t, resp.Result.UploadURL)
+
+	if _, err := db.DB.ExecContext(context.Background(), `DROP TABLE files`); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doPut(t, app, db, token, "", "hello")
+	raw := w.Body.String()
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (%s)", w.Code, raw)
+	}
+	var fr failResp
+	if err := json.Unmarshal([]byte(raw), &fr); err != nil {
+		t.Fatal(err)
+	}
+	if fr.OK || fr.Error.Message != "failed to upload" {
+		t.Fatalf("got ok=%v msg=%q, want failed to upload", fr.OK, fr.Error.Message)
+	}
+	if strings.Contains(raw, "downloadUrl") {
+		t.Errorf("response leaked a downloadUrl: %s", raw)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (insert failure must delete the object)", n)
 	}
 }
 

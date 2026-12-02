@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"mime"
@@ -68,6 +68,15 @@ const (
 	// other.
 	uploadTokenDomain = "dropbox-upload-grant\n"
 )
+
+// maxUploadCap is the byte cap shared by POST / and signed-upload grants.
+// A non-positive MaxUploadSize means unset and falls back to defaultMaxUploadSize.
+func (a *App) maxUploadCap() int64 {
+	if a.MaxUploadSize > 0 {
+		return a.MaxUploadSize
+	}
+	return defaultMaxUploadSize
+}
 
 // uploadGrant is the signed, self-describing capability carried in an upload
 // token. Short JSON keys keep the token compact.
@@ -166,10 +175,7 @@ func (a *App) uploadURLHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Size bounds, enforced at upload time. maxSize is clamped to the service
 	// cap; minSize never drops below 1 so an upload URL can't accept 0 bytes.
-	maxCap := a.MaxUploadSize
-	if maxCap <= 0 {
-		maxCap = defaultMaxUploadSize
-	}
+	maxCap := a.maxUploadCap()
 	maxSize := req.MaxSize
 	if maxSize <= 0 || maxSize > maxCap {
 		maxSize = maxCap
@@ -280,12 +286,10 @@ func (a *App) uploadDirectHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opts := &blob.WriterOptions{CacheControl: "public, max-age=86400"}
-	if g.ContentType != "" {
-		opts.ContentType = g.ContentType
-	}
-	if g.Filename != "" {
-		opts.ContentDisposition = fmt.Sprintf(`attachment; filename="%s"`, escapeFilename(g.Filename))
+	opts := &blob.WriterOptions{
+		CacheControl:       "public, max-age=86400",
+		ContentType:        cmp.Or(g.ContentType, defaultContentType),
+		ContentDisposition: attachmentDisposition(g.Filename),
 	}
 
 	bw, err := a.Bucket.NewWriter(r.Context(), g.FN, opts)
@@ -343,10 +347,13 @@ func (a *App) uploadDirectHandler(w http.ResponseWriter, r *http.Request) {
 			size = excluded.size,
 			expires_at = excluded.expires_at
 	`, g.FN, g.ProjectID, n, g.Filename, g.TTL, expiresAt, downloadToken); err != nil {
-		// Match the direct upload handler: the bytes are safely stored, so log
-		// and still return success rather than lose the upload. The file serves
-		// via the no-row fallback (no expiry enforced) until an operator notices.
+		// The upsert did not commit. GC only selects rows, so a rowless object
+		// would be served with no expiry. Delete it and fail — no download URL.
+		// A replay whose upsert fails removes the object too; the caller can retry.
 		slog.Error("insert file metadata", "error", err)
+		a.deleteObject(r, g.FN)
+		jsonFail(w, "failed to upload", http.StatusInternalServerError)
+		return
 	}
 
 	// Clear any cached negative for this fn: a download attempted before the

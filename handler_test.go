@@ -258,6 +258,159 @@ func TestUpload_ChunkedNonEmptyBodySucceeds(t *testing.T) {
 	}
 }
 
+func TestUpload_UnderMaxSize(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+	app.MaxUploadSize = 800
+
+	// Past blob.Writer's 512-byte content-type sniff, still under the cap.
+	body := strings.Repeat("a", 600)
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	r = r.WithContext(db.Ctx())
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var resp uploadResp
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK {
+		t.Fatal("expected ok=true")
+	}
+	fn := tokenToFn(t, resp.Result.DownloadURL)
+	got, err := bkt.ReadAll(t.Context(), fn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != body {
+		t.Errorf("object = %q, want %q", got, body)
+	}
+	if n := db.CountFiles(t); n != 1 {
+		t.Fatalf("db files = %d, want 1", n)
+	}
+	var size int64
+	if err := db.DB.QueryRowContext(t.Context(), `SELECT size FROM files`).Scan(&size); err != nil {
+		t.Fatal(err)
+	}
+	if size != int64(len(body)) {
+		t.Errorf("stored size = %d, want %d", size, len(body))
+	}
+}
+
+func TestUpload_ContentLengthOverMaxSize(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+	app.MaxUploadSize = 4
+
+	// 10-byte body with a matching Content-Length, over the 4-byte cap.
+	// Reject before opening a writer: no object, no row.
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("0123456789"))
+	r = r.WithContext(db.Ctx())
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", w.Code)
+	}
+	var resp failResp
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK || resp.Error.Message != "file too large" {
+		t.Errorf("got ok=%v msg=%q, want file too large", resp.OK, resp.Error.Message)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (rejected before write)", n)
+	}
+	if n := db.CountFiles(t); n != 0 {
+		t.Errorf("db files = %d, want 0", n)
+	}
+}
+
+func TestUpload_ChunkedOverMaxSize(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+	app.MaxUploadSize = 600
+
+	// Longer than the cap, and longer than blob.Writer's 512-byte content-type
+	// sniff, so the driver writer is opened mid-stream before the cap trips.
+	// ContentLength == -1 skips the early check. The streaming cap must still
+	// reject, drop the partial object, and skip the files row.
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat("x", 700)))
+	r = r.WithContext(db.Ctx())
+	r.ContentLength = -1
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", w.Code)
+	}
+	var resp failResp
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK || resp.Error.Message != "file too large" {
+		t.Errorf("got ok=%v msg=%q, want file too large", resp.OK, resp.Error.Message)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (partial object deleted)", n)
+	}
+	if n := db.CountFiles(t); n != 0 {
+		t.Errorf("db files = %d, want 0", n)
+	}
+}
+
+func TestUpload_ExactlyMaxSizeChunked(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+	app.MaxUploadSize = 600
+
+	// Exactly the cap is accepted, including once the 512-byte sniff has
+	// already opened the driver writer. ContentLength == -1 forces the
+	// streaming guard to decide, which is the off-by-one-sensitive path.
+	body := strings.Repeat("b", 600)
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	r = r.WithContext(db.Ctx())
+	r.ContentLength = -1
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", w.Code, w.Body.String())
+	}
+	var resp uploadResp
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK {
+		t.Fatalf("expected ok=true, body %s", w.Body.String())
+	}
+	if n := countObjects(t, bkt); n != 1 {
+		t.Errorf("bucket objects = %d, want 1", n)
+	}
+	if n := db.CountFiles(t); n != 1 {
+		t.Errorf("db files = %d, want 1", n)
+	}
+	var size int64
+	if err := db.DB.QueryRowContext(t.Context(), `SELECT size FROM files`).Scan(&size); err != nil {
+		t.Fatal(err)
+	}
+	if size != int64(len(body)) {
+		t.Errorf("stored size = %d, want %d", size, len(body))
+	}
+}
+
 func TestUpload_Success(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
@@ -310,6 +463,43 @@ func TestUpload_Success(t *testing.T) {
 	}
 	if gotToken != wantToken {
 		t.Errorf("stored token = %q, want %q (matching downloadUrl)", gotToken, wantToken)
+	}
+}
+
+func TestUpload_MetadataInsertFailure(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	bkt := newTestBucket(t)
+	app := newTestApp(bkt, authorized)
+
+	// Drop the table so the INSERT fails after the object is written.
+	if _, err := db.DB.ExecContext(context.Background(), `DROP TABLE files`); err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.NewReader("hello world")
+	r := httptest.NewRequest(http.MethodPost, "/", body)
+	r = r.WithContext(db.Ctx())
+	r.ContentLength = int64(len("hello world"))
+	w := httptest.NewRecorder()
+	app.uploadHandler(w, r)
+
+	raw := w.Body.String()
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (%s)", w.Code, raw)
+	}
+	var resp failResp
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK || resp.Error.Message != "failed to upload" {
+		t.Fatalf("got ok=%v msg=%q, want failed to upload", resp.OK, resp.Error.Message)
+	}
+	if strings.Contains(raw, "downloadUrl") {
+		t.Errorf("response leaked a downloadUrl: %s", raw)
+	}
+	if n := countObjects(t, bkt); n != 0 {
+		t.Errorf("bucket objects = %d, want 0 (insert failure must delete the object)", n)
 	}
 }
 
@@ -431,8 +621,11 @@ func TestUpload_FilenameFromQuery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(attrs.ContentDisposition, `filename="report.pdf"`) {
-		t.Errorf("bucket Content-Disposition = %q, want to contain filename=\"report.pdf\"", attrs.ContentDisposition)
+	if attrs.ContentDisposition != `attachment; filename="report.pdf"` {
+		t.Errorf("bucket Content-Disposition = %q", attrs.ContentDisposition)
+	}
+	if attrs.ContentType != defaultContentType {
+		t.Errorf("bucket Content-Type = %q, want %s", attrs.ContentType, defaultContentType)
 	}
 }
 
@@ -461,8 +654,8 @@ func TestUpload_FilenameFromHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(attrs.ContentDisposition, `filename="report.pdf"`) {
-		t.Errorf("bucket Content-Disposition = %q, want to contain filename=\"report.pdf\"", attrs.ContentDisposition)
+	if attrs.ContentDisposition != `attachment; filename="report.pdf"` {
+		t.Errorf("bucket Content-Disposition = %q", attrs.ContentDisposition)
 	}
 }
 
@@ -495,31 +688,59 @@ func TestUpload_FilenameWithQuotesEscaped(t *testing.T) {
 	}
 }
 
-func TestUpload_NoFilenameNoContentDisposition(t *testing.T) {
+func TestUpload_NoFilenameStoresDownloadHeaders(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
 	bkt := newTestBucket(t)
 	app := newTestApp(bkt, authorized)
 
-	body := strings.NewReader("data")
-	r := httptest.NewRequest(http.MethodPost, "/", body)
+	const html = "<!DOCTYPE html><html><body><script>alert(1)</script></body></html>"
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(html))
 	r = r.WithContext(db.Ctx())
-	r.ContentLength = 4
+	r.ContentLength = int64(len(html))
+	r.Header.Set("Content-Type", "text/html")
 	w := httptest.NewRecorder()
 	app.uploadHandler(w, r)
 
 	var resp uploadResp
 	json.NewDecoder(w.Body).Decode(&resp)
+	if !resp.OK {
+		t.Fatalf("upload failed: %s", w.Body.String())
+	}
 	fn := tokenToFn(t, resp.Result.DownloadURL)
 	attrs, err := bkt.Attributes(t.Context(), fn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attrs.ContentDisposition != "" {
-		t.Errorf("Content-Disposition = %q, want empty when no filename provided", attrs.ContentDisposition)
+	if attrs.ContentDisposition != "attachment" {
+		t.Errorf("Content-Disposition = %q, want attachment", attrs.ContentDisposition)
+	}
+	if attrs.ContentType != defaultContentType {
+		t.Errorf("Content-Type = %q, want %s (request type must not be stored or sniffed)", attrs.ContentType, defaultContentType)
 	}
 	if attrs.CacheControl != "public, max-age=86400" {
 		t.Errorf("Cache-Control = %q, want public, max-age=86400", attrs.CacheControl)
+	}
+
+	token := strings.TrimPrefix(resp.Result.DownloadURL, app.BaseURL)
+	dr := httptest.NewRequest(http.MethodGet, "/files/"+token, nil)
+	dr = dr.WithContext(db.Ctx())
+	dw := httptest.NewRecorder()
+	app.routes().ServeHTTP(dw, dr)
+	if dw.Code != http.StatusOK {
+		t.Fatalf("download status = %d, want 200 (%s)", dw.Code, dw.Body.String())
+	}
+	if dw.Body.String() != html {
+		t.Errorf("download body = %q", dw.Body.String())
+	}
+	if ct := dw.Header().Get("Content-Type"); ct != defaultContentType {
+		t.Errorf("download Content-Type = %q, want %s", ct, defaultContentType)
+	}
+	if cd := dw.Header().Get("Content-Disposition"); cd != "attachment" {
+		t.Errorf("download Content-Disposition = %q, want attachment", cd)
+	}
+	if xn := dw.Header().Get("X-Content-Type-Options"); xn != "nosniff" {
+		t.Errorf("download X-Content-Type-Options = %q, want nosniff", xn)
 	}
 }
 
@@ -834,10 +1055,46 @@ func TestEscapeFilename(t *testing.T) {
 		{`"quoted"`, "quoted"},
 		{"", ""},
 		{`"`, ""},
+		{`a\b`, "ab"},
+		{"a\r\nb.txt", "ab.txt"},
+		{"a\x00b", "ab"},
 	}
 	for _, tc := range cases {
 		if got := escapeFilename(tc.in); got != tc.want {
 			t.Errorf("escapeFilename(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestAttachmentDisposition(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ in, want string }{
+		{"", "attachment"},
+		{`"`, "attachment"},
+		{"report.pdf", `attachment; filename="report.pdf"`},
+		{`say "hi".txt`, `attachment; filename="say hi.txt"`},
+		{"a\r\nb.txt", `attachment; filename="ab.txt"`},
+	}
+	for _, tc := range cases {
+		if got := attachmentDisposition(tc.in); got != tc.want {
+			t.Errorf("attachmentDisposition(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFilenameFromDisposition(t *testing.T) {
+	t.Parallel()
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"attachment", ""},
+		{"inline", ""},
+		{`attachment; filename="hello.txt"`, "hello.txt"},
+		{`inline; filename="page.html"`, "page.html"},
+		{"not a disposition", ""},
+	}
+	for _, tc := range cases {
+		if got := filenameFromDisposition(tc.in); got != tc.want {
+			t.Errorf("filenameFromDisposition(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

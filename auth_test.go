@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -287,5 +288,105 @@ func TestCheckAuth_CacheKeyDistinguishesTokens(t *testing.T) {
 
 	if got := calls.Load(); got != 2 {
 		t.Errorf("auth API called %d times, want 2 (one per distinct token)", got)
+	}
+}
+
+func TestAuthClientHasTimeout(t *testing.T) {
+	t.Parallel()
+	if authClient.Timeout != authClientTimeout {
+		t.Fatalf("authClient.Timeout = %s, want %s", authClient.Timeout, authClientTimeout)
+	}
+	if authClient == http.DefaultClient {
+		t.Fatal("authClient must not be http.DefaultClient")
+	}
+}
+
+func TestCheckAuth_ClientTimeout(t *testing.T) {
+	// Not parallel: this replaces the package-level client. Parallel tests
+	// park on t.Parallel before they call checkAuth, and cleanup restores
+	// the client before they resume.
+	orig := authClient
+	const clientTimeout = 200 * time.Millisecond
+	authClient = &http.Client{Timeout: clientTimeout}
+	t.Cleanup(func() { authClient = orig })
+
+	var calls atomic.Int64
+	token := "Bearer " + t.Name()
+	registerAuthMock(t, token, func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body so the server notices when the client gives up.
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if calls.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		jsonAuthMock(true, true)(w, r)
+	})
+
+	start := time.Now()
+	result := checkAuth(t.Context(), token, "myproject", "")
+	elapsed := time.Since(start)
+	if result.Authorized {
+		t.Fatal("expected unauthorized when /me.authorized times out")
+	}
+	// A client with no timeout would sit until this test's deadline.
+	if elapsed > time.Second {
+		t.Fatalf("checkAuth took %s, want around %s", elapsed, clientTimeout)
+	}
+
+	// The timed-out call must not be cached. A later caller with a live
+	// client reaches the API and can succeed.
+	authClient = orig
+	result = checkAuth(t.Context(), token, "myproject", "")
+	if !result.Authorized {
+		t.Fatal("expected the retry after a timeout to call /me.authorized again")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("auth API called %d times, want 2", got)
+	}
+}
+
+func TestCheckAuth_CancelsWithRequestContext(t *testing.T) {
+	t.Parallel()
+	token := "Bearer " + t.Name()
+	started := make(chan struct{})
+	handlerDone := make(chan struct{})
+	registerAuthMock(t, token, func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body first. net/http only watches for a client
+		// disconnect after the request body has been consumed.
+		io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		close(started)
+		<-r.Context().Done()
+		close(handlerDone)
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan AuthResult, 1)
+	go func() {
+		done <- checkAuth(ctx, token, "myproject", "")
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for /me.authorized to start")
+	}
+	cancel()
+
+	select {
+	case result := <-done:
+		if result.Authorized {
+			t.Fatal("expected unauthorized after the request context was cancelled")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkAuth did not return after the request context was cancelled")
+	}
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight /me.authorized was not cancelled with the request context")
 	}
 }

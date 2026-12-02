@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"log/slog"
 	"net/http"
 
@@ -11,16 +13,33 @@ import (
 )
 
 func (a *App) gcHandler(w http.ResponseWriter, r *http.Request) {
-	if a.InternalSecret != "" && r.Header.Get("Authorization") != "Bearer "+a.InternalSecret {
+	if a.InternalSecret == "" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if !bearerEqual(r.Header.Get("Authorization"), a.InternalSecret) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if err := a.runGC(r.Context()); err != nil {
 		slog.Error("gc", "error", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// bearerEqual reports whether header is "Bearer " + secret.
+// Both sides are hashed to a fixed-length digest first: hmac.Equal
+// returns immediately when the slices differ in length, which would
+// leak the secret's length.
+func bearerEqual(header, secret string) bool {
+	if secret == "" {
+		return false
+	}
+	got := sha256.Sum256([]byte(header))
+	want := sha256.Sum256([]byte("Bearer " + secret))
+	return hmac.Equal(got[:], want[:])
 }
 
 func (a *App) runGC(ctx context.Context) error {
