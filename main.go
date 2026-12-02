@@ -90,6 +90,9 @@ func main() {
 	srv.Addr = ":" + port
 	srv.Use(healthz.New())
 	srv.Use(logger.Stdout())
+	// Inside the logger: it has already copied RequestURI into the record.
+	// Overwrite that field so capability tokens are not written to stdout.
+	srv.Use(redactTokenAccessLog())
 	srv.UseFunc(pgctx.Middleware(db))
 	srv.Handler = app.routes()
 
